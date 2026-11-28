@@ -1,5 +1,6 @@
 ﻿using fftivc.unitcontrol.Configuration;
 using fftivc.unitcontrol.Template;
+using fftivc.unitcontrol.Template.Configuration;
 using NenTools.ImGui.Interfaces;
 using NenTools.ImGui.Interfaces.Shell;
 using Reloaded.Hooks.Definitions;
@@ -13,111 +14,83 @@ using System.Drawing;
 
 namespace fftivc.unitcontrol
 {
-    /// <summary>
-    /// Your mod logic goes here.
-    /// </summary>
-    public class Mod : ModBase // <= Do not Remove.
+    public class Mod : ModBase
     {
-        /// <summary>
-        /// Provides access to the mod loader API.
-        /// </summary>
         private readonly IModLoader _modLoader;
 
-        /// <summary>
-        /// Provides access to the Reloaded.Hooks API.
-        /// </summary>
-        /// <remarks>This is null if you remove dependency on Reloaded.SharedLib.Hooks in your mod.</remarks>
         private readonly Reloaded.Hooks.ReloadedII.Interfaces.IReloadedHooks? _hooks;
 
-        /// <summary>
-        /// Provides access to the Reloaded logger.
-        /// </summary>
         private readonly ILogger _logger;
 
-        /// <summary>
-        /// Entry point into the mod, instance that created this class.
-        /// </summary>
         private readonly IMod _owner;
 
-        /// <summary>
-        /// Provides access to this mod's configuration.
-        /// </summary>
         private Config _configuration;
 
-        /// <summary>
-        /// The configuration of the currently executing mod.
-        /// </summary>
         private readonly IModConfig _modConfig;
 
         UIntPtr BattleUnitsBaseAddress;
 
-        /// <summary>
-        /// Offset from the start of the <c>BattleUnitsBase</c> AOB match to the
-        /// <c>lea r15, [rip+disp32]</c> instruction that computes the battle unit array address.
-        /// </summary>
         private const int BattleUnitsPatternLeaOffset = 0x2A;
 
-        // The hooked function is really `char f(void)` - it never reads any of these four argument
-        // registers (it overwrites rcx/rdx/r8/r9 before use) and only defines the low byte of RAX.
-        // Declaring it as a pass-through Int64 deliberately preserves the full RAX as the caller
-        // would have seen it; narrowing this to `byte` would let the trampoline alter the upper
-        // bits. See sub_140216C04 in the 1.5.2 IDB.
         [Function(CallingConventions.Microsoft)]
-        private delegate Int64 TransitionIntoBattle(Int64 a1, Int64 a2, Int64 a3, Int64 a4);
+        private delegate long TransitionIntoBattle();
         private IHook<TransitionIntoBattle> TransitionIntoBattle_Hook;
         UIntPtr TransitionIntoBattleAddress;
 
-        private Int64 TransitionIntoBattle_Replacement(Int64 a1, Int64 a2, Int64 a3, Int64 a4)
+        private long TransitionIntoBattle_Replacement()
         {
-            var ret = TransitionIntoBattle_Hook.OriginalFunction(a1, a2, a3, a4);
+            var ret = TransitionIntoBattle_Hook.OriginalFunction();
 
-            // Battle setup - runs once per battle, so dump the full roster here.
-            UpdateUnitControl(verbose: true);
+            UpdateUnitControl();
 
             return ret;
         }
 
-        /// <summary>
-        /// AOB for <c>NewEntry</c>. Matches exactly once in both supported builds:
-        /// <c>0x1403041A4</c> in 1.5.2 and <c>0x14FA2BE60</c> in 1.2.0.
-        /// </summary>
+        [Function(CallingConventions.Microsoft)]
+        private delegate void rec_eventstatus(int unitIndex, int animId);
+        private IHook<rec_eventstatus> rec_eventstatus_Hook;
+        nint rec_eventstatus_Address;
+
+        private void rec_eventstatus_Replacement(int unitIndex, int animId)
+        {
+            rec_eventstatus_Hook.OriginalFunction(unitIndex, animId);
+
+            _logger.WriteLineAsync($"[{_modConfig.ModId}] rec_eventstatus: unitIndex: {unitIndex}, animId: {animId}.", Color.LightGreen);
+
+            var pBattleUnit = BattleUnitsBaseAddress + (nuint)(BattleUnits.Stride * unitIndex);
+            Memory.Instance.Read<byte>(pBattleUnit + BattleUnits.OffsetSpriteSet, out var spriteSet);
+            Memory.Instance.Read<byte>(pBattleUnit + BattleUnits.OffsetIndex, out var unitIndexCurrent);
+            Memory.Instance.Read<byte>(pBattleUnit + BattleUnits.OffsetJob, out var job);
+            Memory.Instance.Read<byte>(pBattleUnit + BattleUnits.OffsetFlags2, out var flags2);
+            Memory.Instance.Read<byte>(pBattleUnit + BattleUnits.OffsetFlags1, out var flags1);
+            Memory.Instance.Read<byte>(pBattleUnit + BattleUnits.OffsetFlags2Mirror, out var flags2Mirror);
+
+            var combinedFlags2 = (byte)(flags2 | flags2Mirror);
+
+            if (_configuration.LoggingEnabled)
+                _logger.WriteLine($"[{_modConfig.ModId}] Before: {unitIndex:d2} SpriteSet:0x{spriteSet:X2}, Index:0x{unitIndex:X2}, Job:0x{job:X2}, Flags1:0x{flags1:X2}, Flags2:0x{flags2:X2}, Flags2Copy:0x{flags2Mirror:X2}", Color.Goldenrod);
+
+            UpdateUnitControl();
+
+            if (_configuration.LoggingEnabled)
+                _logger.WriteLine($"[{_modConfig.ModId}] After:  {unitIndex:d2} SpriteSet:0x{spriteSet:X2}, Index:0x{unitIndex:X2}, Job:0x{job:X2}, Flags1:0x{flags1:X2}, Flags2:0x{flags2:X2}, Flags2Copy:0x{flags2Mirror:X2}", Color.Goldenrod);
+        }
+
         private const string NewEntryPattern = "48 63 05 ?? ?? ?? ?? 4C 8D 15 ?? ?? ?? ?? 48 C1 E0 ?? 42 88 4C 10";
 
-        // Real prototype (1.5.2):
-        //   __int64 NewEntry(int x, int y, __int16 facingHi, __int16 facingLo, __int16 job,
-        //                    __int16 a6, __int16 a7, BWORK *pBattleUnit, int flag);
-        // Declared as pass-through Int64s so the trampoline cannot alter the argument slots.
         [Function(CallingConventions.Microsoft)]
-        private delegate Int64 NewEntry(Int64 x, Int64 y, Int64 facingHi, Int64 facingLo, Int64 job, Int64 a6, Int64 a7, Int64 pBattleUnit, Int64 flag);
+        private delegate long NewEntry(int x, int y, short facingHi, short facingLo, short job, short a6, short a7, long pBattleUnit, int flag);
         private IHook<NewEntry> NewEntry_Hook;
 
-        /// <summary>Period of the periodic re-apply backstop, in milliseconds.</summary>
         private const int ReapplyIntervalMs = 1000;
 
         private System.Threading.Timer? _reapplyTimer;
 
-        /// <summary>
-        /// Fires for every unit that appears on the field - battle start and mid-battle alike - and
-        /// re-applies unit control so newly added units are covered.
-        /// <para>
-        /// <c>NewEntry</c> appends the unit to the 16-entry <c>gEntryArray</c> presentation table and
-        /// is the one funnel shared by every placement path: <c>set_playerwork_common</c>,
-        /// <c>set_playerwork_single</c> and <c>set_monsterwork</c> at battle start,
-        /// <c>PlaceUnitAtActivePanel</c> mid-battle, and - the case the other hooks missed - the
-        /// battle event script (<c>event_maincommon_0</c>) via <c>requestNewAnimation</c> /
-        /// <c>requestEntryAnimation</c>.
-        /// </para>
-        /// <para>
-        /// The unit pointer arrives in <c>pBattleUnit</c>, so a per-unit application is possible if
-        /// the whole-array sweep ever becomes too chatty; for now the sweep keeps one code path.
-        /// </para>
-        /// </summary>
-        private Int64 NewEntry_Replacement(Int64 x, Int64 y, Int64 facingHi, Int64 facingLo, Int64 job, Int64 a6, Int64 a7, Int64 pBattleUnit, Int64 flag)
+        private long NewEntry_Replacement(int x, int y, short facingHi, short facingLo, short job, short a6, short a7, long pBattleUnit, int flag)
         {
             var ret = NewEntry_Hook.OriginalFunction(x, y, facingHi, facingLo, job, a6, a7, pBattleUnit, flag);
 
-            // Fires once per unit placed, so stay quiet - only actual control changes get logged.
-            UpdateUnitControl(verbose: false);
+            UpdateUnitControl();
 
             return ret;
         }
@@ -170,10 +143,7 @@ namespace fftivc.unitcontrol
                 BattleUnitsBaseAddress = (nuint)((nint)lea_address + 7 + offsetAddress);
                 _logger.WriteLineAsync($"[{_modConfig.ModId}] BattleUnitsBase Address found at 0x{BattleUnitsBaseAddress:X}.", Color.LightGreen);
             };
-            // The instruction after the /GS cookie load is `xor rax, rsp`. MSVC encodes that as
-            // 48 31 E0 in FFT_enhanced 1.2.0 but as 48 33 C4 in 1.5.2, so the encoding is masked
-            // out. Both variants resolve to BattleUnits__bwork, and this pattern matches exactly
-            // once in both versions.
+
             startupScanner.AddMainModuleScan("48 89 5C 24 ?? 48 89 6C 24 ?? 48 89 74 24 ?? 57 41 56 41 57 48 83 EC ?? 48 8B 05 ?? ?? ?? ?? 48 ?? ?? 48 89 44 24 ?? 48 63 F1 4C 8D 3D", findBattleUnitsBase);
 
             Action<Reloaded.Memory.Sigscan.Definitions.Structs.PatternScanResult> TransitionIntoBattleAction = result =>
@@ -207,8 +177,29 @@ namespace fftivc.unitcontrol
             };
             startupScanner.AddMainModuleScan("E8 ?? ?? ?? ?? 48 8B 0D ?? ?? ?? ?? 48 85 C9 74 ?? E8 ?? ?? ?? ?? 48 8B 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? 84 C0 74", TransitionIntoBattleAction);
 
-            // Unit appearance hook: covers reinforcements and event-script unit additions, which the
-            // battle transition hook above does not see.
+            Action<Reloaded.Memory.Sigscan.Definitions.Structs.PatternScanResult> rec_eventstatus = result =>
+            {
+                if (!result.Found)
+                {
+                    _logger.WriteLineAsync($"[{_modConfig.ModId}] Failed to find AoB pattern for rec_eventstatus!", Color.OrangeRed);
+                    return;
+                }
+
+                rec_eventstatus_Address = Process.GetCurrentProcess().MainModule.BaseAddress + result.Offset;
+
+
+                rec_eventstatus_Hook = _hooks!.CreateHook<rec_eventstatus>(rec_eventstatus_Replacement, (long)rec_eventstatus_Address).Activate();
+
+                if (!rec_eventstatus_Hook.IsHookEnabled)
+                {
+                    _logger.WriteLineAsync($"[{_modConfig.ModId}] Failed to hook rec_eventstatus function at 0x{rec_eventstatus_Address:X}.", Color.OrangeRed);
+                    return;
+                }
+
+                _logger.WriteLineAsync($"[{_modConfig.ModId}] Hooked rec_eventstatus function at 0x{rec_eventstatus_Address:X}.", Color.LightGreen);
+            };
+            startupScanner.AddMainModuleScan("48 89 5C 24 ?? 89 54 24 ?? 55 56 57 41 54 41 55 41 56 41 57 48 83 EC ?? 45 33 F6 48 63 D9 66 44 39 35 ?? ?? ?? ?? 74 ?? 41 8D 4E ?? E8 ?? ?? ?? ?? 4C 63 C0 B9", rec_eventstatus);
+
             Action<Reloaded.Memory.Sigscan.Definitions.Structs.PatternScanResult> NewEntryAction = result =>
             {
                 if (!result.Found)
@@ -257,77 +248,38 @@ namespace fftivc.unitcontrol
             settingsMenu.imGui = imGui;
             imGuiShell.AddComponent(settingsMenu);
 
-            // Backstop so a unit added through a placement path we have not hooked still gets covered.
-            // Deliberately not driven from the ImGui component's Render(): that only ticks while the
-            // overlay is actually visible (IsOverlay is false here), so closing the overlay would
-            // silently disable it. See OnReapplyTick for why running it off-thread is cheap.
             _reapplyTimer = new System.Threading.Timer(_ => OnReapplyTick(), null, ReapplyIntervalMs, ReapplyIntervalMs);
 
             _logger.WriteLine($"[{_modConfig.ModId}] UnitControl loaded...");
         }
 
-        /// <summary>
-        /// The configuration instance currently in use.
-        /// <para>
-        /// The template swaps this out whenever the config file changes on disk, so always read it
-        /// through this property instead of caching it - a cached copy becomes stale (and detached
-        /// from its file watcher) as soon as anything writes to Config.json.
-        /// </para>
-        /// </summary>
         public Config Configuration => _configuration;
 
-        /// <summary>
-        /// Persists the current configuration to disk and re-applies it to the battle in progress.
-        /// </summary>
         public void ApplyConfiguration()
         {
             _configuration.Save?.Invoke();
 
-            // User-initiated, so show the full roster alongside any changes.
-            UpdateUnitControl(verbose: true);
+            UpdateUnitControl();
         }
 
-        /// <summary>
-        /// Restores every setting to its default value, saves the result and re-applies it.
-        /// </summary>
         public void ResetConfigurationToDefaults()
         {
             _configuration.ResetToDefaults();
             ApplyConfiguration();
         }
 
-        /// <summary>
-        /// Periodic backstop that re-applies the configuration without depending on any hook firing.
-        /// <para>
-        /// The hooks only cover the unit placement paths that have been identified, so a unit added
-        /// through a path we have not found - a scripted reinforcement, for example - would otherwise
-        /// keep whatever control state the game gave it. <see cref="SetUnitControlled"/> returns early
-        /// for units already in the requested state, so once everything has converged this performs
-        /// zero writes and only the 21 x 6 flag reads.
-        /// </para>
-        /// </summary>
         private void OnReapplyTick()
         {
             try
             {
-                UpdateUnitControl(verbose: false);
+                UpdateUnitControl();
             }
             catch (Exception ex)
             {
-                // A background tick must never take the game down with it.
                 if (_configuration.LoggingEnabled) _logger.WriteLine($"[{_modConfig.ModId}] Reapply tick failed: {ex.Message}", Color.OrangeRed);
             }
         }
 
-        /// <summary>
-        /// Brings every battle unit in line with the configuration.
-        /// </summary>
-        /// <param name="verbose">
-        /// When <c>true</c>, logs every live unit and its flags before applying anything. That listing
-        /// is diagnostic output, so it is reserved for the rare entry points (battle transition and
-        /// config change); the per-placement hook and the periodic backstop stay quiet and only log
-        /// the control changes they actually make.
-        /// </param>
         public void UpdateUnitControl(bool verbose = false)
         {
             if (BattleUnitsBaseAddress == 0)
@@ -352,17 +304,13 @@ namespace fftivc.unitcontrol
                     continue;
                 }
 
-                // Flags2 and its mirror at +0x1EE are two copies of the same byte for our purposes,
-                // so treat either copy being set as "set".
                 var combinedFlags2 = (byte)(flags2 | flags2Mirror);
 
-                // Mirrors the game's own guest/special-unit test: (Flags2 & 0x04) || (Flags1 & 0x09).
-                // See set_status_counter (0x140278CFE), unitwork_init2all (0x140278E55) and
-                // check_tobe_crystal (0x14030FA73). Those all read the +0x05 copy of Flags2, so this
-                // deliberately uses `flags2` rather than the combined byte used for the team test.
-                var isGuest = (flags1 & BattleUnits.Flags1GuestMask) != 0
-                           || (flags2 & BattleUnits.Flags2NonCrystalMask) != 0;
+                var isGuest = (flags1 & BattleUnits.Flags1GuestMask) != 0;
 
+                //var isGuest = (flags1 & BattleUnits.Flags1GuestMask) != 0
+                //           || (flags2 & BattleUnits.Flags2NonCrystalMask) != 0;
+                 
                 if (isGuest)
                 {
                     if (verbose && configuration.LoggingEnabled) _logger.WriteLine($"[{_modConfig.ModId}] {i:d2} Guest SpriteSet:0x{spriteSet:X2}, Index:0x{unitIndex:X2}, Job:0x{job:X2}, Flags1:0x{flags1:X2}, Flags2:0x{flags2:X2}, Flags2Copy:0x{flags2Mirror:X2}", Color.Goldenrod);
@@ -382,15 +330,9 @@ namespace fftivc.unitcontrol
             }
         }
 
-        /// <summary>
-        /// Brings <c>Flags2</c> and its mirror at <c>+0x1EE</c> in line with
-        /// <paramref name="shouldControl"/>. Writes nothing when the unit already matches.
-        /// </summary>
-        /// <param name="slot">Array slot, logged only so a change can be lined up with a roster dump.</param>
-        /// <param name="label">Guest / Enemy / Player, matching the roster dump.</param>
         private void SetUnitControlled(nuint pBattleUnit, byte flags2, byte flags2Mirror, byte combinedFlags2, bool shouldControl, int slot, string label)
         {
-            if (shouldControl == ((combinedFlags2 & BattleUnits.Flags2HumanControl) != 0))
+            if (shouldControl == ((flags2 & BattleUnits.Flags2HumanControl) != 0) && ((flags2Mirror & BattleUnits.Flags2HumanControl) != 0))
             {
                 return;
             }

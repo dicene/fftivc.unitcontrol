@@ -28,13 +28,7 @@ namespace fftivc.unitcontrol.Configuration
         [DefaultValue(true)]
         public bool ControlPlayerUnits { get; set; } = true;
 
-        /// <summary>
-        /// Restores every setting to the value declared in its <see cref="DefaultValueAttribute"/>.
-        /// <para>
-        /// Defaults are: player units controlled, guests and enemies left to the AI.
-        /// Derived from the attributes so that adding a new setting does not require updating this method.
-        /// </para>
-        /// </summary>
+
         public void ResetToDefaults()
         {
             foreach (var property in typeof(Config).GetProperties(BindingFlags.Public | BindingFlags.Instance))

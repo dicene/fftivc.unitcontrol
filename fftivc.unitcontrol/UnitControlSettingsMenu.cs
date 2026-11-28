@@ -23,7 +23,7 @@ namespace fftivc.unitcontrol
         public IImGui imGui { get; set; }
 
         public bool IsOverlay => false;
-        public bool WindowOpen = true;
+        public bool WindowOpen = false;
 
         public void RenderMenu(IImGuiShell imGuiShell)
         {
@@ -38,7 +38,6 @@ namespace fftivc.unitcontrol
             if (!WindowOpen)
                 return;
 
-            // Always read the live config: the template replaces the instance whenever Config.json changes.
             var configuration = _mod.Configuration;
 
             var size = imGui.GetMainViewport().Size;
@@ -47,7 +46,6 @@ namespace fftivc.unitcontrol
             imGui.SetNextWindowSize(new Vector2(400, workSize.Y * 0.8f), ImGuiCond.ImGuiCond_Appearing);
             imGui.SetNextWindowPos(new Vector2(size.X - 400 - 100, workSize.Y * 0.2f / 2f), ImGuiCond.ImGuiCond_Appearing);
             imGui.PushFontFloat(null, 18f);
-            // Must be pushed before Begin() for it to apply to the window background itself.
             imGui.PushStyleColorImVec4(ImGuiCol.ImGuiCol_WindowBg, Color.FromArgb(150, 0, 0, 0).ToV4());
 
             var visible = imGui.Begin("Unit Control Settings", ref WindowOpen, ImGuiWindowFlags.ImGuiWindowFlags_None);

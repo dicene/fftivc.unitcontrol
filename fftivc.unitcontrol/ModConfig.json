@@ -2,7 +2,7 @@
   "ModId": "fftivc.unitcontrol",
   "ModName": "Unit Control",
   "ModAuthor": "Dicene",
-  "ModVersion": "1.1.1",
+  "ModVersion": "1.2.0",
   "ModDescription": "Change human vs computer control of your units, guests, and enemy units.",
   "ModDll": "fftivc.unitcontrol.dll",
   "ModIcon": "Preview.png",
